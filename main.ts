@@ -1,142 +1,189 @@
-// Undervisited Radar v1: sustained-growth breakout ranker.
+// Undervisited Radar v2: sustained-growth breakout ranker (recorded rebuild).
 //
 // Reads one Roblox snapshot (/input/<id>.in), ranks the eligible games
-// (< 25,000 visits) likeliest to pass 100,000 visits within 30 days, and
-// writes {"ranked": [...]} (at most 10 ids) to /output/<id>.out.
+// (fewer than 25,000 visits) most likely to reach 100,000 visits within
+// the 30 days after the snapshot, and writes {"ranked": [...]} (at most
+// 10 ids) to /output/<id>.out.
 //
-// Method (fitted on the 12 public practice snapshots):
-//  - Week kind from platform drift: the median last-3-days / first-3-days
-//    ratio of established games (age > 30). Below ~0.87 the week is a
-//    no-breakout week (answer the empty list: the only way to score).
-//    0.87-1.0 quiet (list 2), 1.0-1.15 normal (list 6), above 1.15 viral
-//    (list 10).
-//  - Each game's daily growth is estimated with a Theil-Sen slope on
-//    log(daily visits): the median of all pairwise slopes, so a single
-//    spike day cannot fake growth. The current level is the fitted value
-//    at the last day (median residual). Games older than 60 days never
-//    broke out in practice, so they are filtered out. A growth estimate
-//    from few nonzero days is noisy, so it is shrunk by nz/14 (a game
-//    with 4 days of history keeps only 4/14 of its estimated slope).
-//  - Projected 30-day total = visits + level * ((1+g)^30 - 1) / g with
-//    g capped at 0.18/day; games with fewer than 4 nonzero days are new
-//    launches whose growth is guessed from staying power (favorites
-//    share, session length, growth inside the launch).
-//  - A small staying-power multiplier (favorites share, session length)
-//    adjusts the projection.
+// How it decides, in plain terms:
+//  - First it reads the mood of the whole week from the platform drift:
+//    the median, over established games (released more than 30 days ago),
+//    of (visits in the last 3 days) / (visits in the first 3 days).
+//    A falling platform means a week where nothing breaks out, so the
+//    answer is the empty list -- the only way to score there. A flat
+//    week gets a short list, a rising week a longer one, a booming week
+//    the full ten.
+//  - For each game it estimates daily growth with a Theil-Sen slope on
+//    log(daily visits): the median of every pairwise slope, so one big
+//    spike day cannot fake sustained growth. The current level is the
+//    median of the last three nonzero days -- a fitted trend line would
+//    overstate a game whose last days already turn down. A growth
+//    estimate built on few nonzero days is noisy, so the slope is
+//    shrunk by (nz/14)^2.5, and games older than 60 days are dropped
+//    (none broke out in practice).
+//  - Brand-new launches (fewer than 4 nonzero days) have too little
+//    history to trust a slope, so their growth is guessed from staying
+//    power instead: the share of visits that became favorites and the
+//    average session length, with the observed launch-window growth as a
+//    floor.
+//  - The 30-day total is projected geometrically from the recent level
+//    and the shrunk growth (capped at 0.25/day), nudged by a small
+//    staying-power multiplier. Games are ranked by that projection.
 // Pure arithmetic, no randomness, no clock, no network: deterministic.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-type Game = {
+interface Game {
   id: string;
   visits: number;
   favorites: number;
   avg_session_min: number;
   days_since_release: number;
   daily_visits: number[];
-};
-
-const G_CAP = 0.18;
-const HORIZON = 30;
-const AGE_MAX = 60;
-const LAUNCH_BASE = 0.05;
-const QFAC = 0.2;
-
-function median(xs: number[]): number {
-  if (xs.length === 0) return 0;
-  const s = [...xs].sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return s.length % 2 === 1 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
-// Robust growth + level: Theil-Sen slope on log(daily) over nonzero days,
-// level = fitted value at the last day (median residual in log space).
-function theilSen(d: number[]): { slope: number; level: number } {
-  const pts: Array<[number, number]> = [];
-  for (let i = 0; i < d.length; i++) {
-    if (d[i] > 0) pts.push([i, Math.log(d[i])]);
+const MAX_VISITS = 25000;
+const HORIZON_DAYS = 30;
+const MAX_AGE = 60;
+const MAX_GROWTH = 0.25;
+const DRIFT_NONE = 0.87;
+const DRIFT_QUIET = 1.0;
+const DRIFT_VIRAL = 1.15;
+
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const ordered = [...values].sort((a, b) => a - b);
+  const mid = ordered.length >> 1;
+  return ordered.length % 2 === 1
+    ? ordered[mid]
+    : (ordered[mid - 1] + ordered[mid]) / 2;
+}
+
+// Robust daily growth from one game's 14 daily counts: the Theil-Sen
+// slope of log(count) against day index, plus how many days had visits.
+function trend(daily: number[]): { slope: number; nonzero: number } {
+  const points: Array<[number, number]> = [];
+  for (let day = 0; day < daily.length; day++) {
+    if (daily[day] > 0) points.push([day, Math.log(daily[day])]);
   }
-  if (pts.length === 0) return { slope: 0, level: 0 };
-  if (pts.length === 1) return { slope: 0, level: Math.exp(pts[0][1]) };
+  if (points.length < 2) return { slope: 0, nonzero: points.length };
   const slopes: number[] = [];
-  for (let a = 0; a < pts.length; a++) {
-    for (let b = a + 1; b < pts.length; b++) {
-      slopes.push((pts[b][1] - pts[a][1]) / (pts[b][0] - pts[a][0]));
+  for (let i = 0; i < points.length; i++) {
+    for (let j = i + 1; j < points.length; j++) {
+      slopes.push((points[j][1] - points[i][1]) / (points[j][0] - points[i][0]));
     }
   }
-  const slope = median(slopes);
-  const last = d.length - 1;
-  const levelLog = median(pts.map(([x, y]) => y + slope * (last - x)));
-  return { slope, level: Math.exp(levelLog) };
+  return { slope: median(slopes), nonzero: points.length };
 }
 
-function projectedTotal(g: Game): number {
-  const d = g.daily_visits;
-  const nz = d.reduce((c, v) => c + (v > 0 ? 1 : 0), 0);
-  const fav = g.visits > 0 ? g.favorites / g.visits : 0;
-  const sess = g.avg_session_min;
-  let level: number;
-  let growth: number;
-  if (nz >= 4) {
-    const ts = theilSen(d);
-    level = ts.level;
-    growth = Math.max(0, Math.min(G_CAP, ts.slope)) * (nz / 14);
-  } else {
-    const vals = d.filter((v) => v > 0);
-    level = vals.length > 0 ? vals[vals.length - 1] : 0;
-    const inner =
-      vals.length >= 2 && vals[0] > 0 ? Math.max(0, Math.log(vals[vals.length - 1] / vals[0])) : 0;
-    growth = LAUNCH_BASE * (0.4 + Math.min(fav, 0.15) * 5 + Math.min(sess, 30) / 40 + 0.3 * inner);
-    growth = Math.max(0, Math.min(G_CAP, growth));
+// Current level: the median of the last three days that had visits.
+// A fitted trend value would overstate a game already turning down.
+function recentLevel(daily: number[]): number {
+  const seen: number[] = [];
+  for (let day = daily.length - 1; day >= 0 && seen.length < 3; day--) {
+    if (daily[day] > 0) seen.push(daily[day]);
   }
-  const future = growth > 0.001 ? level * ((Math.pow(1 + growth, HORIZON) - 1) / growth) : level * HORIZON;
-  let total = g.visits + future;
-  const q =
-    1 + QFAC * (Math.min(fav, 0.15) * 5 - 0.25) + QFAC * 0.5 * (Math.min(sess, 30) / 15 - 1);
-  total *= Math.max(0.5, q);
-  return total;
+  return median(seen);
 }
 
-function weekKind(games: Game[]): "none" | "quiet" | "normal" | "viral" {
-  const ratios: number[] = [];
-  for (const g of games) {
-    if (g.days_since_release <= 30) continue;
-    const first3 = g.daily_visits.slice(0, 3).reduce((a, b) => a + b, 0);
-    const last3 = g.daily_visits.slice(-3).reduce((a, b) => a + b, 0);
-    if (first3 > 0) ratios.push(last3 / first3);
-  }
-  const drift = median(ratios);
-  if (drift < 0.87) return "none";
-  if (drift < 1.0) return "quiet";
-  if (drift < 1.15) return "normal";
-  return "viral";
+// Staying power, 0..1: how much of the audience sticks around.
+// Favorites share is measured against a 0.20 ceiling, session length
+// against a 45-minute ceiling; both are capped, then averaged.
+function stayingPower(game: Game): number {
+  const favShare = game.visits > 0 ? game.favorites / game.visits : 0;
+  const favPart = Math.min(favShare / 0.2, 1);
+  const sessPart = Math.min(game.avg_session_min / 45, 1);
+  return 0.5 * favPart + 0.5 * sessPart;
+}
+
+// Geometric 30-day growth factor: sum of (1+g)^k for k = 0..29.
+function growthFactor(g: number): number {
+  if (Math.abs(g) < 1e-9) return HORIZON_DAYS;
+  return (Math.pow(1 + g, HORIZON_DAYS) - 1) / g;
 }
 
 function main(): void {
-  const inputDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
-  const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-  const files = fs.readdirSync(inputDir).filter((f) => f.endsWith(".in")).sort();
-  if (files.length === 0) return;
-  const inFile = files[0];
-  const snap = JSON.parse(fs.readFileSync(path.join(inputDir, inFile), "utf8"));
-  const games: Game[] = snap.games ?? [];
-  const kind = weekKind(games);
-  const listLen = kind === "none" ? 0 : kind === "quiet" ? 2 : kind === "normal" ? 6 : 10;
-  const ranked: string[] = [];
-  if (listLen > 0) {
-    const scored: Array<{ total: number; id: string }> = [];
-    for (const g of games) {
-      if (g.visits >= 25000) continue;
-      if (g.days_since_release > AGE_MAX) continue;
-      scored.push({ total: projectedTotal(g), id: g.id });
-    }
-    scored.sort((a, b) => (b.total - a.total !== 0 ? b.total - a.total : a.id < b.id ? -1 : 1));
-    for (const s of scored.slice(0, listLen)) ranked.push(s.id);
+  // Locate the single case file: argv wins, otherwise the only .in
+  // file in the input directory. The grader mounts the case under
+  // /input (and hands the same directory through MAKEFUN_INPUT_DIR
+  // when it runs the entry as a plain process); the answer goes to
+  // the matching file under /output (or MAKEFUN_OUTPUT_DIR).
+  const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+  let inPath = process.argv[2];
+  let outPath = process.argv[3];
+  if (!inPath) {
+    const names = fs
+      .readdirSync(inputDir)
+      .filter((n) => n.endsWith(".in"))
+      .sort();
+    const name = names[0];
+    inPath = path.join(inputDir, name);
+    outPath = path.join(outputDir, name.replace(/\.in$/, ".out"));
   }
-  fs.mkdirSync(outputDir, { recursive: true });
-  const outFile = inFile.replace(/\.in$/, ".out");
-  fs.writeFileSync(path.join(outputDir, outFile), JSON.stringify({ ranked }) + "\n", "utf8");
+  if (!outPath) {
+    const base = path.basename(inPath).replace(/\.in$/, "");
+    outPath = path.join(outputDir, `${base}.out`);
+  }
+
+  const snap = JSON.parse(fs.readFileSync(inPath, "utf8")) as {
+    games: Game[];
+  };
+  const games = snap.games;
+
+  // Week mood from platform drift over established games.
+  const ratios: number[] = [];
+  for (const g of games) {
+    if (g.days_since_release <= 30) continue;
+    const first = g.daily_visits[0] + g.daily_visits[1] + g.daily_visits[2];
+    const last =
+      g.daily_visits[11] + g.daily_visits[12] + g.daily_visits[13];
+    if (first > 0) ratios.push(last / first);
+  }
+  const drift = ratios.length > 0 ? median(ratios) : 1;
+  let listSize: number;
+  if (drift < DRIFT_NONE) listSize = 0;
+  else if (drift < DRIFT_QUIET) listSize = 2;
+  else if (drift < DRIFT_VIRAL) listSize = 6;
+  else listSize = 10;
+
+  if (listSize === 0) {
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, JSON.stringify({ ranked: [] }));
+    return;
+  }
+
+  // Score every eligible game by its projected 30-day total.
+  const scored: Array<{ id: string; projected: number }> = [];
+  for (const g of games) {
+    if (g.visits >= MAX_VISITS) continue;
+    if (g.days_since_release > MAX_AGE) continue;
+    const { slope, nonzero } = trend(g.daily_visits);
+    const level = recentLevel(g.daily_visits);
+    const quality = stayingPower(g);
+    // Shrink noisy slopes toward zero; brand-new launches lean on
+    // staying power instead of the handful of days they have.
+    let growth = slope * Math.pow(nonzero / 14, 2.5);
+    if (nonzero < 4) {
+      const launchGuess = 0.14 * quality;
+      if (launchGuess > growth) growth = launchGuess;
+    }
+    if (growth > MAX_GROWTH) growth = MAX_GROWTH;
+    const multiplier = 0.9 + 0.2 * quality;
+    const projected =
+      g.visits + level * growthFactor(growth) * multiplier;
+    scored.push({ id: g.id, projected });
+  }
+
+  scored.sort((a, b) => {
+    if (b.projected !== a.projected) return b.projected - a.projected;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+
+  const ranked = scored.slice(0, listSize).map((s) => s.id);
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(outPath, JSON.stringify({ ranked }));
 }
 
 main();
